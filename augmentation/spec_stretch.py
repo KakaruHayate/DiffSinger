@@ -73,7 +73,10 @@ class SpectrogramStretchAugmentation(BaseAugmentation):
             #      the transformed mel spectrograms through the vocoder.
             # But there are actually no perfect ways to make them all accurate
             # and stable.
-            for v_name in VARIANCE_CHECKLIST:
+            curve_names = list(VARIANCE_CHECKLIST)
+            if hparams.get('use_mouth_opening', False):
+                curve_names.append('mouth_opening')
+            for v_name in curve_names:
                 if v_name in item:
                     aug_item[v_name] = resample_align_curve(
                         aug_item[v_name],

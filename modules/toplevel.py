@@ -24,9 +24,10 @@ from utils.hparams import hparams
 
 
 class ShallowDiffusionOutput:
-    def __init__(self, *, aux_out=None, diff_out=None):
+    def __init__(self, *, aux_out=None, diff_out=None, opec_out=None):
         self.aux_out = aux_out
         self.diff_out = diff_out
+        self.opec_out = opec_out
 
 
 class DiffSingerAcoustic(CategorizedModule, ParameterAdaptorModule):
@@ -43,13 +44,30 @@ class DiffSingerAcoustic(CategorizedModule, ParameterAdaptorModule):
 
         self.use_shallow_diffusion = hparams.get('use_shallow_diffusion', False)
         self.shallow_args = hparams.get('shallow_diffusion_args', {})
+        self.use_mouth_opening = hparams.get('use_mouth_opening', False)
+        self.mel_dims = out_dims
+        self.opec_repeat_bins = hparams.get('mouth_opening_repeat_bins', 24) if self.use_mouth_opening else 0
+        self.opec_dims = self.opec_repeat_bins
+        self.spec_dims = self.mel_dims + self.opec_dims
+        self.opec_min = hparams.get('mouth_opening_min', 0.)
+        self.opec_max = hparams.get('mouth_opening_max', 1.)
+        mel_spec_min = list(hparams['spec_min'])
+        mel_spec_max = list(hparams['spec_max'])
+        if len(mel_spec_min) == 1:
+            mel_spec_min = mel_spec_min * self.mel_dims
+        if len(mel_spec_max) == 1:
+            mel_spec_max = mel_spec_max * self.mel_dims
+        spec_min = mel_spec_min + ([self.opec_min] * self.opec_repeat_bins if self.use_mouth_opening else [])
+        spec_max = mel_spec_max + ([self.opec_max] * self.opec_repeat_bins if self.use_mouth_opening else [])
+        self.spec_min = spec_min
+        self.spec_max = spec_max
         if self.use_shallow_diffusion:
             self.train_aux_decoder = self.shallow_args['train_aux_decoder']
             self.train_diffusion = self.shallow_args['train_diffusion']
             self.aux_decoder_grad = self.shallow_args['aux_decoder_grad']
             self.aux_decoder = AuxDecoderAdaptor(
-                in_dims=hparams['hidden_size'], out_dims=out_dims, num_feats=1,
-                spec_min=hparams['spec_min'], spec_max=hparams['spec_max'],
+                in_dims=hparams['hidden_size'], out_dims=self.spec_dims, num_feats=1,
+                spec_min=spec_min, spec_max=spec_max,
                 aux_decoder_arch=self.shallow_args['aux_decoder_arch'],
                 aux_decoder_args=self.shallow_args['aux_decoder_args']
             )
@@ -57,6 +75,8 @@ class DiffSingerAcoustic(CategorizedModule, ParameterAdaptorModule):
         self.backbone_type = compat.get_backbone_type(hparams)
         self.backbone_args = compat.get_backbone_args(hparams, self.backbone_type)
         if self.diffusion_type == 'ddpm':
+            if self.use_mouth_opening:
+                raise NotImplementedError('Mouth opening is only supported by rectified flow models.')
             self.diffusion = GaussianDiffusion(
                 out_dims=out_dims,
                 num_feats=1,
@@ -69,40 +89,75 @@ class DiffSingerAcoustic(CategorizedModule, ParameterAdaptorModule):
             )
         elif self.diffusion_type == 'reflow':
             self.diffusion = RectifiedFlow(
-                out_dims=out_dims,
+                out_dims=self.spec_dims,
                 num_feats=1,
                 t_start=hparams['T_start'],
                 time_scale_factor=hparams['time_scale_factor'],
                 backbone_type=self.backbone_type,
                 backbone_args=self.backbone_args,
-                spec_min=hparams['spec_min'],
-                spec_max=hparams['spec_max']
+                spec_min=spec_min,
+                spec_max=spec_max,
+                opec_index=self.mel_dims if self.use_mouth_opening else None,
+                opec_repeat_bins=self.opec_repeat_bins if self.use_mouth_opening else 1
             )
         else:
             raise NotImplementedError(self.diffusion_type)
 
     def forward(
             self, txt_tokens, mel2ph, f0, key_shift=None, speed=None,
-            spk_embed_id=None, languages=None, gt_mel=None, infer=True, **kwargs
+            spk_embed_id=None, languages=None, gt_mel=None, gt_mouth_opening=None,
+            shift_mouth_opening=None, infer=True, **kwargs
     ) -> ShallowDiffusionOutput:
         condition = self.fs2(
             txt_tokens, mel2ph, f0, key_shift=key_shift, speed=speed,
             spk_embed_id=spk_embed_id, languages=languages,
             **kwargs
         )
+        if self.use_mouth_opening:
+            if gt_mouth_opening is not None:
+                if gt_mel is not None and gt_mouth_opening.shape[1] != gt_mel.shape[1]:
+                    gt_mouth_opening = F.interpolate(
+                        gt_mouth_opening[:, None, :].float(),
+                        size=gt_mel.shape[1], mode='linear', align_corners=False
+                    )[:, 0, :]
+                gt_spec = torch.cat([
+                    gt_mel,
+                    gt_mouth_opening.unsqueeze(-1).repeat(1, 1, self.opec_repeat_bins)
+                ], dim=-1)
+            else:
+                gt_spec = gt_mel
+            if shift_mouth_opening is not None:
+                shift_norm = shift_mouth_opening * (2.0 / (self.opec_max - self.opec_min))
+                if mel2ph is not None:
+                    shift_norm = shift_norm * (mel2ph > 0).to(shift_norm.dtype)
+            else:
+                shift_norm = None
+        else:
+            gt_spec = gt_mel
+            shift_norm = None
+
         if infer:
             if self.use_shallow_diffusion:
                 aux_mel_pred = self.aux_decoder(condition, infer=True)
                 aux_mel_pred *= ((mel2ph > 0).float()[:, :, None])
-                if gt_mel is not None and self.shallow_args['val_gt_start']:
-                    src_mel = gt_mel
+                if gt_spec is not None and self.shallow_args['val_gt_start']:
+                    src_mel = gt_spec
                 else:
                     src_mel = aux_mel_pred
             else:
                 aux_mel_pred = src_mel = None
-            mel_pred = self.diffusion(condition, src_spec=src_mel, infer=True)
-            mel_pred *= ((mel2ph > 0).float()[:, :, None])
-            return ShallowDiffusionOutput(aux_out=aux_mel_pred, diff_out=mel_pred)
+            spec_pred = self.diffusion(
+                condition, src_spec=src_mel, infer=True, shift_spec=shift_norm
+            )
+            mask = ((mel2ph > 0).float()[:, :, None])
+            if self.use_mouth_opening:
+                mel_pred = spec_pred[..., :self.mel_dims] * mask
+                opec_pred = spec_pred[..., self.mel_dims:] * mask
+                opec_pred = opec_pred.mean(dim=-1).clamp(min=self.opec_min, max=self.opec_max)
+            else:
+                mel_pred = spec_pred * mask
+                opec_pred = None
+            return ShallowDiffusionOutput(aux_out=aux_mel_pred, diff_out=mel_pred, opec_out=opec_pred)
         else:
             if self.use_shallow_diffusion:
                 if self.train_aux_decoder:
@@ -111,14 +166,14 @@ class DiffSingerAcoustic(CategorizedModule, ParameterAdaptorModule):
                 else:
                     aux_out = None
                 if self.train_diffusion:
-                    diff_out = self.diffusion(condition, gt_spec=gt_mel, infer=False)
+                    diff_out = self.diffusion(condition, gt_spec=gt_spec, infer=False)
                 else:
                     diff_out = None
                 return ShallowDiffusionOutput(aux_out=aux_out, diff_out=diff_out)
 
             else:
                 aux_out = None
-                diff_out = self.diffusion(condition, gt_spec=gt_mel, infer=False)
+                diff_out = self.diffusion(condition, gt_spec=gt_spec, infer=False)
                 return ShallowDiffusionOutput(aux_out=aux_out, diff_out=diff_out)
 
 

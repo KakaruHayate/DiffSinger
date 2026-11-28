@@ -39,14 +39,16 @@ class DiffSingerAcousticONNX(DiffSingerAcoustic):
             )
         elif self.diffusion_type == 'reflow':
             self.diffusion = RectifiedFlowONNX(
-                out_dims=out_dims,
+                out_dims=self.spec_dims,
                 num_feats=1,
                 t_start=hparams['T_start'],
                 time_scale_factor=hparams['time_scale_factor'],
                 backbone_type=self.backbone_type,
                 backbone_args=self.backbone_args,
-                spec_min=hparams['spec_min'],
-                spec_max=hparams['spec_max']
+                spec_min=self.spec_min,
+                spec_max=self.spec_max,
+                opec_index=self.mel_dims if self.use_mouth_opening else None,
+                opec_repeat_bins=self.opec_repeat_bins if self.use_mouth_opening else 1
             )
         else:
             raise ValueError(f"Invalid diffusion type: {self.diffusion_type}")
@@ -102,6 +104,32 @@ class DiffSingerAcousticONNX(DiffSingerAcoustic):
         mel_pred = self.diffusion(condition, steps=steps)
         return self.ensure_mel_base(mel_pred)
 
+    def forward_shallow_reflow_with_opec(
+            self, condition: Tensor, x_end: Tensor,
+            depth, steps: int, shift_mouth_opening: Tensor = None
+    ):
+        if shift_mouth_opening is not None:
+            shift_mouth_opening = shift_mouth_opening * (2.0 / (self.opec_max - self.opec_min))
+        spec_pred = self.diffusion(
+            condition, x_end=x_end, depth=depth, steps=steps,
+            shift_mouth_opening=shift_mouth_opening
+        )
+        return self._split_spec(spec_pred)
+
+    def forward_reflow_with_opec(self, condition: Tensor, steps: int, shift_mouth_opening: Tensor = None):
+        if shift_mouth_opening is not None:
+            shift_mouth_opening = shift_mouth_opening * (2.0 / (self.opec_max - self.opec_min))
+        spec_pred = self.diffusion(
+            condition, steps=steps, shift_mouth_opening=shift_mouth_opening
+        )
+        return self._split_spec(spec_pred)
+
+    def _split_spec(self, spec_pred: Tensor):
+        mel_pred = self.ensure_mel_base(spec_pred[..., :self.mel_dims])
+        opec_pred = spec_pred[..., self.mel_dims:].mean(dim=-1).float()
+        opec_pred = opec_pred.clamp(min=self.opec_min, max=self.opec_max)
+        return mel_pred, opec_pred
+
     def view_as_fs2_aux(self) -> nn.Module:
         model = copy.deepcopy(self)
         del model.diffusion
@@ -123,9 +151,15 @@ class DiffSingerAcousticONNX(DiffSingerAcoustic):
         del model.fs2
         if self.use_shallow_diffusion:
             del model.aux_decoder
-            model.forward = model.forward_shallow_reflow
+            if self.use_mouth_opening:
+                model.forward = model.forward_shallow_reflow_with_opec
+            else:
+                model.forward = model.forward_shallow_reflow
         else:
-            model.forward = model.forward_reflow
+            if self.use_mouth_opening:
+                model.forward = model.forward_reflow_with_opec
+            else:
+                model.forward = model.forward_reflow
         return model
 
 

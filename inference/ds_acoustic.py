@@ -134,6 +134,22 @@ class DiffSingerAcousticInfer(BaseSVSInfer):
                 )).to(self.device)[None]
                 summary[v_name] = 'manual'
 
+        if hparams.get('use_mouth_opening', False):
+            shift = param.get('shift_mouth_opening')
+            if shift is None:
+                shift_seq = np.zeros(length, dtype=np.float32)
+                summary['shift_mouth_opening'] = 'default(0)'
+            else:
+                shift_seq = resample_align_curve(
+                    np.array(shift.split(), np.float32),
+                    original_timestep=float(param['shift_mouth_opening_timestep']),
+                    target_timestep=self.timestep,
+                    align_length=length
+                )
+                summary['shift_mouth_opening'] = 'manual'
+            batch['shift_mouth_opening'] = torch.from_numpy(
+                shift_seq.astype(np.float32)
+            ).to(self.device)[None]
         if hparams['use_key_shift_embed']:
             shift_min, shift_max = hparams['augmentation_args']['random_pitch_shifting']['range']
             gender = param.get('gender')
@@ -201,6 +217,7 @@ class DiffSingerAcousticInfer(BaseSVSInfer):
             txt_tokens,  languages=sample.get('languages'),
             mel2ph=sample['mel2ph'], f0=sample['f0'], **variances,
             key_shift=sample.get('key_shift'), speed=sample.get('speed'),
+            shift_mouth_opening=sample.get('shift_mouth_opening'),
             spk_mix_embed=spk_mix_embed,
             infer=True
         )

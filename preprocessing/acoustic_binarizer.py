@@ -16,6 +16,7 @@ import librosa
 import numpy as np
 import torch
 
+import modules.estimators
 from basics.base_binarizer import BaseBinarizer
 from modules.fastspeech.tts_modules import LengthRegulator
 from modules.pe import get_pitch_extractor
@@ -43,10 +44,15 @@ ACOUSTIC_ITEM_ATTRIBUTES = [
     'breathiness',
     'voicing',
     'tension',
+    'mouth_opening',
     'key_shift',
     'speed',
 ]
 WAV_CANDIDATE_EXTENSIONS = ['.wav', '.flac']
+
+# The R3MOE estimator is heavyweight; keep one instance per binarizer process.
+mouth_opening_estimator = None
+mouth_opening_smooth = None
 
 
 class AcousticBinarizer(BaseBinarizer):
@@ -57,6 +63,7 @@ class AcousticBinarizer(BaseBinarizer):
         self.need_breathiness = hparams['use_breathiness_embed']
         self.need_voicing = hparams['use_voicing_embed']
         self.need_tension = hparams['use_tension_embed']
+        self.need_mouth_opening = hparams.get('use_mouth_opening', False)
         assert hparams['mel_base'] == 'e', (
             "Mel base must be set to \'e\' according to 2nd stage of the migration plan. "
             "See https://github.com/openvpi/DiffSinger/releases/tag/v2.3.0 for more details."
@@ -206,6 +213,34 @@ class AcousticBinarizer(BaseBinarizer):
                 return None
 
             processed_input['tension'] = tension.cpu().numpy()
+
+        if self.need_mouth_opening:
+            # R3MOE opening-degree curve; the estimator resamples to its own 16 kHz
+            # frontend and returns one value per mel frame.
+            global mouth_opening_estimator, mouth_opening_smooth
+            if mouth_opening_estimator is None:
+                mouth_opening_estimator = modules.estimators.CurveEstimator(
+                    model_path=hparams['mouth_opening_estimator_ckpt'],
+                    device=self.device
+                )
+            mouth_opening = mouth_opening_estimator.estimate(
+                waveform, hparams['audio_sample_rate'], length
+            )
+            if mouth_opening.shape[0] != length:
+                mouth_opening = np.interp(
+                    np.linspace(0, 1, length),
+                    np.linspace(0, 1, mouth_opening.shape[0]),
+                    mouth_opening
+                ).astype(np.float32)
+            if mouth_opening_smooth is None:
+                mouth_opening_smooth = get_smoothing_conv(
+                    round(hparams['mouth_opening_smooth_width'] / self.timestep),
+                    self.device
+                )
+            mouth_opening = mouth_opening_smooth(
+                torch.from_numpy(mouth_opening).to(self.device)[None]
+            )[0]
+            processed_input['mouth_opening'] = mouth_opening.cpu().numpy().astype(np.float32)
 
         if hparams['use_key_shift_embed']:
             processed_input['key_shift'] = 0.

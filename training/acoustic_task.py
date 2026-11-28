@@ -38,8 +38,17 @@ class AcousticDataset(BaseDataset):
         self.need_speed = hparams['use_speed_embed']
         self.need_spk_id = hparams['use_spk_id']
         self.need_lang_id = hparams['use_lang_id']
+        self.need_mouth_opening = hparams.get('use_mouth_opening', False)
 
     def collater(self, samples):
+        if self.need_mouth_opening:
+            for s in samples:
+                if s['mouth_opening'].shape[0] != s['mel'].shape[0]:
+                    # Keep OPEC on the same frame grid as mel even for old binaries.
+                    s['mouth_opening'] = torch.nn.functional.interpolate(
+                        torch.as_tensor(s['mouth_opening']).float()[None, None, :],
+                        size=s['mel'].shape[0], mode='linear', align_corners=False
+                    )[0, 0].numpy()
         batch = super().collater(samples)
         if batch['size'] == 0:
             return batch
@@ -56,6 +65,10 @@ class AcousticDataset(BaseDataset):
         })
         for v_name, v_pad in self.required_variances.items():
             batch[v_name] = utils.collate_nd([s[v_name] for s in samples], v_pad)
+        if self.need_mouth_opening:
+            batch['mouth_opening'] = utils.collate_nd(
+                [s['mouth_opening'] for s in samples], 0.0
+            )
         if self.need_key_shift:
             batch['key_shift'] = torch.FloatTensor([s['key_shift'] for s in samples])[:, None]
         if self.need_speed:
@@ -146,6 +159,13 @@ class AcousticTask(BaseTask):
             self.mel_loss = RectifiedFlowLoss(
                 loss_type=hparams['main_loss_type'], log_norm=hparams['main_loss_log_norm']
             )
+            if hparams.get('use_mouth_opening', False):
+                self.mouth_opening_loss = RectifiedFlowLoss(
+                    loss_type=hparams['main_loss_type'], log_norm=hparams['main_loss_log_norm']
+                )
+                self.lambda_mouth_opening_loss = hparams['lambda_mouth_opening_loss']
+                self.register_validation_loss('mouth_opening_loss')
+                self.register_validation_loss('aux_mouth_opening_loss')
         else:
             raise ValueError(f"Unknown diffusion type: {self.diffusion_type}")
         self.register_validation_loss('mel_loss')
@@ -153,6 +173,17 @@ class AcousticTask(BaseTask):
     def run_model(self, sample, infer=False):
         txt_tokens = sample['tokens']  # [B, T_ph]
         target = sample['mel']  # [B, T_s, M]
+        use_mouth_opening = self.model.use_mouth_opening
+        gt_mouth_opening = sample.get('mouth_opening') if use_mouth_opening else None
+        if gt_mouth_opening is not None and gt_mouth_opening.shape[1] != target.shape[1]:
+            # Some preprocessed binaries store OPEC on a different frame grid.
+            # Align it to the mel target before building the joint spec.
+            gt_mouth_opening = torch.nn.functional.interpolate(
+                gt_mouth_opening[:, None, :].float(),
+                size=target.shape[1],
+                mode='linear',
+                align_corners=False
+            )[:, 0, :]
         mel2ph = sample['mel2ph']  # [B, T_s]
         f0 = sample['f0']
         variances = {
@@ -174,32 +205,61 @@ class AcousticTask(BaseTask):
             txt_tokens, mel2ph=mel2ph, f0=f0, **variances,
             key_shift=key_shift, speed=speed,
             spk_embed_id=spk_embed_id, languages=languages,
-            gt_mel=target, infer=infer
+            gt_mel=target, gt_mouth_opening=gt_mouth_opening, infer=infer
         )
 
         if infer:
             return output
         else:
             losses = {}
+            target_spec = target
+            if use_mouth_opening:
+                assert gt_mouth_opening is not None, 'Missing mouth opening target.'
+                target_spec = torch.cat([
+                    target,
+                    gt_mouth_opening.unsqueeze(-1).repeat(1, 1, self.model.opec_repeat_bins)
+                ], dim=-1)
 
             if output.aux_out is not None:
                 aux_out = output.aux_out
-                norm_gt = self.model.aux_decoder.norm_spec(target)
-                aux_mel_loss = self.lambda_aux_mel_loss * self.aux_mel_loss(aux_out, norm_gt)
-                losses['aux_mel_loss'] = aux_mel_loss
+                norm_gt = self.model.aux_decoder.norm_spec(target_spec)
+                if use_mouth_opening:
+                    aux_mel_loss = self.lambda_aux_mel_loss * self.aux_mel_loss(
+                        aux_out[..., :self.model.mel_dims], norm_gt[..., :self.model.mel_dims]
+                    )
+                    aux_opec_loss = self.lambda_aux_mel_loss * self.aux_mel_loss(
+                        aux_out[..., self.model.mel_dims:], norm_gt[..., self.model.mel_dims:]
+                    )
+                    losses['aux_mel_loss'] = aux_mel_loss
+                    losses['aux_mouth_opening_loss'] = aux_opec_loss
+                else:
+                    aux_mel_loss = self.lambda_aux_mel_loss * self.aux_mel_loss(aux_out, norm_gt)
+                    losses['aux_mel_loss'] = aux_mel_loss
 
             non_padding = (mel2ph > 0).unsqueeze(-1).float()
             if output.diff_out is not None:
                 if self.diffusion_type == 'ddpm':
                     x_recon, x_noise = output.diff_out
                     mel_loss = self.mel_loss(x_recon, x_noise, non_padding=non_padding)
+                    losses['mel_loss'] = mel_loss
                 elif self.diffusion_type == 'reflow':
                     v_pred, v_gt, t = output.diff_out
-                    mel_loss = self.mel_loss(v_pred, v_gt, t=t, non_padding=non_padding)
+                    if use_mouth_opening:
+                        mel_loss = self.mel_loss(
+                            v_pred[:, :, :self.model.mel_dims], v_gt[:, :, :self.model.mel_dims],
+                            t=t, non_padding=non_padding
+                        )
+                        opec_loss = self.lambda_mouth_opening_loss * self.mouth_opening_loss(
+                            v_pred[:, :, self.model.mel_dims:], v_gt[:, :, self.model.mel_dims:],
+                            t=t, non_padding=non_padding
+                        )
+                        losses['mel_loss'] = mel_loss
+                        losses['mouth_opening_loss'] = opec_loss
+                    else:
+                        mel_loss = self.mel_loss(v_pred, v_gt, t=t, non_padding=non_padding)
+                        losses['mel_loss'] = mel_loss
                 else:
                     raise ValueError(f"Unknown diffusion type: {self.diffusion_type}")
-                losses['mel_loss'] = mel_loss
-
             return losses
 
     def on_train_start(self):
@@ -220,12 +280,16 @@ class AcousticTask(BaseTask):
                     if self.use_vocoder:
                         self.plot_wav(
                             data_idx, sample['mel'][i],
-                            mel_out.aux_out[i] if mel_out.aux_out is not None else None,
+                            mel_out.aux_out[i][..., :self.model.mel_dims]
+                            if mel_out.aux_out is not None else None,
                             mel_out.diff_out[i],
                             sample['f0'][i]
                         )
                     if mel_out.aux_out is not None:
-                        self.plot_mel(data_idx, sample['mel'][i], mel_out.aux_out[i], 'auxmel')
+                        self.plot_mel(
+                            data_idx, sample['mel'][i],
+                            mel_out.aux_out[i][..., :self.model.mel_dims], 'auxmel'
+                        )
                     if mel_out.diff_out is not None:
                         self.plot_mel(data_idx, sample['mel'][i], mel_out.diff_out[i], 'diffmel')
         return losses, sample['size']

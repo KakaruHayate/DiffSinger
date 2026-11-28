@@ -34,13 +34,13 @@ class RectifiedFlowONNX(RectifiedFlow):
         b = (self.spec_max + self.spec_min) / 2.
         return x * k + b
 
-    def forward(self, condition, x_end=None, depth=None, steps: int = 10):
+    def forward(self, condition, x_end=None, depth=None, steps: int = 10, shift_mouth_opening=None):
         condition = condition.transpose(1, 2)  # [1, T, H] => [1, H, T]
         device = condition.device
         n_frames = condition.shape[2]
         noise = torch.randn((1, self.num_feats, self.out_dims, n_frames), device=device)
         if x_end is None:
-            t_start = 0.
+            t_start = torch.tensor(0., dtype=torch.float32, device=device)
             x = noise
         else:
             t_start = torch.max(1 - depth, torch.tensor(self.t_start, dtype=torch.float32, device=device))
@@ -57,8 +57,18 @@ class RectifiedFlowONNX(RectifiedFlow):
         t_width = 1. - t_start
         if t_width >= 0.:
             dt = t_width / max(1, steps)
+            shift_scale = 1.0
+            if shift_mouth_opening is not None:
+                if self.opec_index is None:
+                    raise ValueError('shift_mouth_opening requires an opec_index.')
+                shift_scale = dt / torch.clamp(1. - t_start, min=1e-6)
             for t in torch.arange(steps, dtype=torch.long, device=device)[:, None].float() * dt + t_start:
                 x = self.sample_euler(x, t, dt, condition)
+                if shift_mouth_opening is not None:
+                    x[:, 0, self.opec_index:self.opec_index + self.opec_repeat_bins, :] = (
+                        x[:, 0, self.opec_index:self.opec_index + self.opec_repeat_bins, :]
+                        + shift_mouth_opening.unsqueeze(1) * shift_scale
+                    )
 
         if self.num_feats == 1:
             x = x.squeeze(1).permute(0, 2, 1)  # [B, 1, M, T] => [B, T, M]

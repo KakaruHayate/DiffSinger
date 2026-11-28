@@ -143,6 +143,11 @@ class DiffSingerAcousticExporter(BaseExporter):
             }
         dsconfig['use_key_shift_embed'] = self.expose_gender
         dsconfig['use_speed_embed'] = self.expose_velocity
+        dsconfig['use_mouth_opening'] = bool(self.model.use_mouth_opening)
+        if self.model.use_mouth_opening:
+            dsconfig['mouth_opening_min'] = float(self.model.opec_min)
+            dsconfig['mouth_opening_max'] = float(self.model.opec_max)
+            dsconfig['mouth_opening_repeat_bins'] = int(self.model.opec_repeat_bins)
         for variance in VARIANCE_CHECKLIST:
             dsconfig[f'use_{variance}_embed'] = (variance in self.model.fs2.variance_embed_list)
         # sampling acceleration and shallow diffusion
@@ -250,12 +255,14 @@ class DiffSingerAcousticExporter(BaseExporter):
         condition = torch.rand((1, n_frames, hparams['hidden_size']), device=self.device)
 
         # Prepare inputs for backbone tracing and GaussianDiffusion scripting
-        shape = (1, 1, hparams['audio_num_mel_bins'], n_frames)
+        spec_dims = self.model.spec_dims
+        shape = (1, 1, spec_dims, n_frames)
         noise = torch.randn(shape, device=self.device)
-        x_aux = torch.randn((1, n_frames, hparams['audio_num_mel_bins']), device=self.device)
+        x_aux = torch.randn((1, n_frames, spec_dims), device=self.device)
         dummy_time = (torch.rand((1,), device=self.device) * self.model.diffusion.time_scale_factor).float()
         dummy_depth = torch.tensor(0.1, device=self.device)
         dummy_steps = 5
+        dummy_shift = torch.zeros((1, n_frames), device=self.device) if self.model.use_mouth_opening else None
 
         print(f'Tracing {self.backbone_class_name} backbone...')
         if self.model.diffusion_type == 'ddpm':
@@ -276,49 +283,43 @@ class DiffSingerAcousticExporter(BaseExporter):
         )
 
         print(f'Scripting {self.diffusion_class_name}...')
-        diffusion_inputs = [
-            condition,
-            *([x_aux, dummy_depth] if self.model.use_shallow_diffusion else [])
-        ]
+        diffusion_inputs = [condition]
+        if self.model.use_shallow_diffusion:
+            diffusion_inputs += [x_aux, dummy_depth]
+        diffusion_inputs += [dummy_steps]
+        if self.model.use_mouth_opening:
+            diffusion_inputs += [dummy_shift]
         major_mel_decoder = torch.jit.script(
             major_mel_decoder,
-            example_inputs=[
-                (
-                    *diffusion_inputs,
-                    1  # p_sample branch
-                ),
-                (
-                    *diffusion_inputs,
-                    dummy_steps  # p_sample_plms branch
-                )
-            ]
+            example_inputs=[tuple(diffusion_inputs)]
         )
 
         # PyTorch ONNX export for GaussianDiffusion
         print(f'Exporting {self.diffusion_class_name}...')
         torch.onnx.export(
             major_mel_decoder,
-            (
-                *diffusion_inputs,
-                dummy_steps
-            ),
+            tuple(diffusion_inputs),
             self.diffusion_cache_path,
             input_names=[
                 'condition',
                 *(['x_aux', 'depth'] if self.model.use_shallow_diffusion else []),
-                'steps'
+                'steps',
+                *(['shift_mouth_opening'] if self.model.use_mouth_opening else [])
             ],
             output_names=[
-                'mel'
+                'mel',
+                *(['mouth_opening'] if self.model.use_mouth_opening else [])
             ],
             dynamic_axes={
                 'condition': {
                     1: 'n_frames'
                 },
                 **({'x_aux': {1: 'n_frames'}} if self.model.use_shallow_diffusion else {}),
+                **({'shift_mouth_opening': {1: 'n_frames'}} if self.model.use_mouth_opening else {}),
                 'mel': {
                     1: 'n_frames'
-                }
+                },
+                **({'mouth_opening': {1: 'n_frames'}} if self.model.use_mouth_opening else {})
             },
             opset_version=17,
             **onnx_helper.TORCHSCRIPT_EXPORT_KWARGS
@@ -358,7 +359,8 @@ class DiffSingerAcousticExporter(BaseExporter):
 
     def _optimize_diffusion_graph(self, diffusion: onnx.ModelProto) -> onnx.ModelProto:
         onnx_helper.model_override_io_shapes(diffusion, output_shapes={
-            'mel': (1, 'n_frames', hparams['audio_num_mel_bins'])
+            'mel': (1, 'n_frames', hparams['audio_num_mel_bins']),
+            **({'mouth_opening': (1, 'n_frames')} if self.model.use_mouth_opening else {})
         })
         print(f'Running ONNX Simplifier #1 on {self.diffusion_class_name}...')
         diffusion, check = onnxsim.simplify(diffusion, include_subgraph=True)

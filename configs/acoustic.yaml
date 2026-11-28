@@ -63,6 +63,16 @@ use_tension_embed: false
 use_key_shift_embed: false
 use_speed_embed: false
 
+# OPEC / mouth opening: a single switch controlling preprocessing, joint output,
+# the frame-level shift input and ONNX export.
+use_mouth_opening: false
+mouth_opening_estimator_ckpt: checkpoints/r3moe/ema_model_4.pt
+mouth_opening_smooth_width: 0.06
+mouth_opening_repeat_bins: 24
+mouth_opening_min: 0.0
+mouth_opening_max: 1.0
+lambda_mouth_opening_loss: 0.1
+
 diffusion_type: reflow
 use_dual_timestep: true
 time_scale_factor: 1000
@@ -147,3 +157,4 @@ finetune_strict_shapes: true
 
 freezing_enabled: false
 frozen_params: []
+

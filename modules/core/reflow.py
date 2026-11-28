@@ -13,11 +13,13 @@ from utils.hparams import hparams
 class RectifiedFlow(nn.Module):
     def __init__(self, out_dims, num_feats=1, t_start=0., time_scale_factor=1000,
                  backbone_type=None, backbone_args=None,
-                 spec_min=None, spec_max=None):
+                 spec_min=None, spec_max=None, opec_index=None, opec_repeat_bins=1):
         super().__init__()
         self.velocity_fn: nn.Module = build_backbone(out_dims, num_feats, backbone_type, backbone_args)
         self.out_dims = out_dims
         self.num_feats = num_feats
+        self.opec_index = opec_index
+        self.opec_repeat_bins = opec_repeat_bins
         self.use_dual_timestep = hparams.get('use_dual_timestep', False)
         self.use_shallow_diffusion = hparams.get('use_shallow_diffusion', False)
         if self.use_shallow_diffusion:
@@ -44,7 +46,7 @@ class RectifiedFlow(nn.Module):
 
         return v_pred, x_end - x_start, t
 
-    def forward(self, condition, gt_spec=None, src_spec=None, infer=True):
+    def forward(self, condition, gt_spec=None, src_spec=None, infer=True, shift_spec=None):
         cond = condition.transpose(1, 2)
         b, _, n_frames = cond.shape
         device = condition.device
@@ -71,7 +73,7 @@ class RectifiedFlow(nn.Module):
                     spec = spec[:, None, :, :]
             else:
                 spec = None
-            x = self.inference(cond, b=b, x_end=spec, device=device)
+            x = self.inference(cond, b=b, x_end=spec, device=device, shift_spec=shift_spec)
             return self.denorm_spec(x)
 
     @torch.no_grad()
@@ -113,7 +115,7 @@ class RectifiedFlow(nn.Module):
         return x, t
 
     @torch.no_grad()
-    def inference(self, cond, b=1, x_end=None, device=None):
+    def inference(self, cond, b=1, x_end=None, device=None, shift_spec=None):
         noise = torch.randn(b, self.num_feats, self.out_dims, cond.shape[2], device=device)
         t_start = hparams.get('T_start_infer', self.t_start)
         if self.use_shallow_diffusion and t_start > 0:
@@ -132,6 +134,12 @@ class RectifiedFlow(nn.Module):
 
         if t_start < 1:
             dt = (1.0 - t_start) / max(1, infer_step)
+            shift_dt = None
+            if shift_spec is not None:
+                if self.opec_index is None or self.num_feats != 1:
+                    raise ValueError('shift_spec is only supported for a single-feature (mel + opec) flow.')
+                remaining = max(1e-6, 1.0 - t_start)
+                shift_dt = shift_spec * (dt / remaining)
             algorithm_fn = {
                 'euler': self.sample_euler,
                 'rk2': self.sample_rk2,
@@ -144,7 +152,13 @@ class RectifiedFlow(nn.Module):
             for i in tqdm(range(infer_step), desc='sample time step', total=infer_step,
                           disable=not hparams['infer'], leave=False):
                 x, _ = algorithm_fn(x, t_start + i * dts, dt, cond)
+                if shift_dt is not None:
+                    x[:, 0, self.opec_index:self.opec_index + self.opec_repeat_bins, :] = x[:, 0, self.opec_index:self.opec_index + self.opec_repeat_bins, :] + shift_dt.unsqueeze(1)
             x = x.float()
+        elif shift_spec is not None:
+            if self.opec_index is None or self.num_feats != 1:
+                raise ValueError('shift_spec is only supported for a single-feature (mel + opec) flow.')
+            x[:, 0, self.opec_index:self.opec_index + self.opec_repeat_bins, :] = x[:, 0, self.opec_index:self.opec_index + self.opec_repeat_bins, :] + shift_spec.unsqueeze(1)
         x = x.transpose(2, 3).squeeze(1)  # [B, F, M, T] => [B, T, M] or [B, F, T, M]
         return x
 
