@@ -49,9 +49,9 @@ Deviations from F5-TTS, all driven by DiffSinger's interface or ONNX export:
 
 - no text tokens / text encoder: SVS conditioning is the frame-aligned encoder
   output `cond`;
-- Mish is kept (F5-TTS uses it) but implemented by hand as
-  `x * tanh(softplus(x))`: the fused `nn.Mish` op only exists from ONNX opset 18,
-  while Softplus/Tanh/Mul are portable to opset 17;
+- Mish is kept (`nn.Mish`, as in F5-TTS): the ONNX exporter decomposes
+  `aten::mish` into `Softplus + Tanh + Mul`, so it exports on opset 17
+  (verified for both traced and scripted modules, ONNX checker OK);
 - `SiLU` is avoided entirely: it is numerically fragile together with the
   Muon/AdamW optimizer split used here (see the module docstring);
 - RoPE cos/sin are computed at run time from `torch.arange(T)` instead of being

@@ -29,9 +29,9 @@ Design notes (differences from F5-TTS, driven by DiffSinger / ONNX):
   into the graph, so the exported ONNX model has no SDPA op. RoPE uses a runtime
   ``arange`` so that the exported graph stays valid for dynamic frame counts.
 - Activation functions avoid ``SiLU`` (numerically fragile under the Muon/AdamW
-  optimizer used here). F5-TTS's Mish is kept but implemented by hand as
-  ``x * tanh(softplus(x))``; that form only needs Softplus/Tanh/Mul, which is
-  exportable to ONNX opset 17, while the fused ``Mish`` op needs opset 18.
+  optimizer used here). F5-TTS's ``nn.Mish`` is kept: the ONNX exporter
+  decomposes ``aten::mish`` into Softplus + Tanh + Mul, so it works on opset 17
+  (verified: traced and scripted export, ONNX checker OK, ORT diff ~5e-7).
 - When ``use_conditioner_cache`` is set, the conditioner projection is a
   ``Conv1d`` (as in LYNXNet2) so that the ONNX exporter can hoist it out of the
   denoising loop (``utils.onnx_helper.graph_extract_conditioner_projections``).
@@ -60,23 +60,6 @@ class RMSNorm(nn.Module):
         variance = x.pow(2).mean(dim=-1, keepdim=True)
         x = x * torch.rsqrt(variance + self.eps)
         return x * self.weight
-
-
-class Mish(nn.Module):
-    """``x * tanh(softplus(x))``, dispatched by hand instead of ``nn.Mish``.
-
-    ``F.softplus`` is numerically stable (it switches to the identity above the
-    threshold), and Softplus/Tanh/Mul are all native ONNX opset-17 ops, whereas
-    the fused ``Mish`` op only exists from opset 18.
-
-    ``SiLU`` is deliberately not used anywhere in this backbone: it is
-    numerically fragile together with the Muon/AdamW optimizer split used by
-    DiffSinger (large pre-activations occasionally produce unstable updates).
-    Mish - the activation F5-TTS actually uses - behaves better here.
-    """
-
-    def forward(self, x):
-        return x * torch.tanh(F.softplus(x))
 
 
 def rotate_half(x):
@@ -120,8 +103,8 @@ def apply_rotary_pos_emb(x, cos, sin):
 class ConvPositionEmbedding(nn.Module):
     """Local convolutional position embedding (F5-TTS ``ConvPositionEmbedding``).
 
-    Uses the hand-written :class:`Mish` (F5-TTS uses Mish as well) instead of
-    ``nn.Mish``/``nn.SiLU``; see :class:`Mish` for why.
+    Uses ``nn.Mish`` exactly like F5-TTS (SiLU is avoided; see the module
+    docstring). ``nn.Mish`` exports to ONNX as Softplus + Tanh + Mul.
     """
 
     def __init__(self, dim, kernel_size=31, groups=16):
@@ -132,12 +115,12 @@ class ConvPositionEmbedding(nn.Module):
                 dim, dim, kernel_size, groups=groups, padding=kernel_size // 2,
                 init_method=default_conv_weight_init
             ),
-            Mish(),
+            nn.Mish(),
             NHWCConv1d(
                 dim, dim, kernel_size, groups=groups, padding=kernel_size // 2,
                 init_method=default_conv_weight_init
             ),
-            Mish(),
+            nn.Mish(),
         )
 
     def forward(self, x):
@@ -151,7 +134,7 @@ class AdaLayerNorm(nn.Module):
     def __init__(self, dim):
         super().__init__()
         self.dim = dim
-        self.act = Mish()
+        self.act = nn.Mish()
         self.linear = nn.Linear(dim, dim * 6)
         self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
 
@@ -176,7 +159,7 @@ class AdaLayerNormFinal(nn.Module):
     def __init__(self, dim):
         super().__init__()
         self.dim = dim
-        self.act = Mish()
+        self.act = nn.Mish()
         self.linear = nn.Linear(dim, dim * 2)
         self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
 
