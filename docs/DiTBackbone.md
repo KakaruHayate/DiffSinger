@@ -98,18 +98,27 @@ embeddings, so export with `--freeze_gender 0 --freeze_velocity` to keep the
 
 ## Training setup used for the first run
 
-7 speakers (~2 h) taken from the existing corpus: EN tiny singing voice,
+7 speakers (~155 min across 1536 utterances, after the train/valid split
+1531/5) taken from the existing corpus: EN tiny singing voice,
 `Yousa_Normal/Whisper/Bright/Cute/Classic`, `Yoko_Default`.
 
 - acoustic: no shallow diffusion (the DiT predicts the mel directly), conditions
-  on `breathiness` / `voicing` / `tension`, `8 x 512`
-- pitch: `predict_pitch` only, `8 x 256`, shares the variance binary data
+  on `breathiness` / `voicing` / `tension`, `8 x 512`, 16000 updates
+- pitch: `predict_pitch` only, `8 x 256`, shares the variance binary data,
+  10000 updates
 - variance: `breathiness` / `voicing` / `tension`, no pitch, `8 x 192`, shares
-  the variance binary data
+  the variance binary data, 10000 updates
 
 Small-GPU settings: full attention is O(T^2), so `max_batch_frames` is 6000
-(acoustic) / 12000 (curves), `max_batch_size` 6 / 12, with gradient
-checkpointing enabled.
+(acoustic) / 12000 (curves), `max_batch_size` 6 / 12, `ds_workers` 8, with
+gradient checkpointing enabled. Measured on an RTX 2070 (8 GB): ~0.64 s/step
+for the pitch model at ~6.2 GB GPU memory; the acoustic model needs the smaller
+frame cap.
+
+The two curve models share one binarized variance directory: it is produced with
+`predict_pitch=True` so that it contains the note/pitch attributes of the pitch
+model *and* the variance curves, and both models simply ignore the attributes
+they do not use.
 
 The custom dictionaries are **not committed** (`dictionaries/*.txt` is
 git-ignored). The first run copied the four generated dictionaries of the

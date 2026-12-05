@@ -144,11 +144,12 @@ pitch_prediction_args:
     gradient_checkpointing: true
 
 # train and eval (tuned for a single 8 GB GPU)
+ds_workers: 8
 max_batch_frames: 12000
 max_batch_size: 12
 max_val_batch_frames: 12000
 max_val_batch_size: 1
-max_updates: 20000
+max_updates: 10000
 val_check_interval: 1000
 num_ckpt_keep: 8
 permanent_ckpt_start: 10000
