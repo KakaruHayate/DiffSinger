@@ -111,7 +111,8 @@ class LYNXNet(nn.Module):
         self.strong_cond = strong_cond
         nn.init.zeros_(self.output_projection.weight)
 
-    def forward(self, spec, diffusion_step, cond, diffusion_step_2=None, mask=None):
+    def forward(self, spec, diffusion_step, cond, diffusion_step_2=None, mask=None,
+                padding_mask=None):
         """
         :param spec: [B, F, M, T]
         :param diffusion_step: [B, 1]

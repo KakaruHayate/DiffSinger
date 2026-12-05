@@ -90,6 +90,8 @@ class DiffSingerAcoustic(CategorizedModule, ParameterAdaptorModule):
             spk_embed_id=spk_embed_id, languages=languages,
             **kwargs
         )
+        # [B, T] True for real frames; the tail of a batch is padded with mel2ph == 0
+        padding_mask = mel2ph > 0
         if infer:
             if self.use_shallow_diffusion:
                 aux_mel_pred = self.aux_decoder(condition, infer=True)
@@ -111,14 +113,18 @@ class DiffSingerAcoustic(CategorizedModule, ParameterAdaptorModule):
                 else:
                     aux_out = None
                 if self.train_diffusion:
-                    diff_out = self.diffusion(condition, gt_spec=gt_mel, infer=False)
+                    diff_out = self.diffusion(
+                        condition, gt_spec=gt_mel, infer=False, padding_mask=padding_mask
+                    )
                 else:
                     diff_out = None
                 return ShallowDiffusionOutput(aux_out=aux_out, diff_out=diff_out)
 
             else:
                 aux_out = None
-                diff_out = self.diffusion(condition, gt_spec=gt_mel, infer=False)
+                diff_out = self.diffusion(
+                    condition, gt_spec=gt_mel, infer=False, padding_mask=padding_mask
+                )
                 return ShallowDiffusionOutput(aux_out=aux_out, diff_out=diff_out)
 
 
@@ -263,6 +269,9 @@ class DiffSingerVariance(CategorizedModule, ParameterAdaptorModule):
             mel2ph = self.lr(dur_pred_align)
             mel2ph = F.pad(mel2ph, [0, base_pitch.shape[1] - mel2ph.shape[1]])
 
+        # [B, T] True for real frames; batch tails are padded with mel2ph == 0
+        padding_mask = mel2ph > 0 if mel2ph is not None else None
+
         encoder_out = F.pad(encoder_out, [0, 0, 1, 0])
         mel2ph_ = mel2ph[..., None].repeat([1, 1, hparams['hidden_size']])
         condition = torch.gather(encoder_out, 1, mel2ph_)
@@ -333,7 +342,9 @@ class DiffSingerVariance(CategorizedModule, ParameterAdaptorModule):
             if infer:
                 pitch_pred_out = self.pitch_predictor(pitch_cond, infer=True)
             else:
-                pitch_pred_out = self.pitch_predictor(pitch_cond, pitch - base_pitch, infer=False)
+                pitch_pred_out = self.pitch_predictor(
+                    pitch_cond, pitch - base_pitch, infer=False, padding_mask=padding_mask
+                )
         else:
             pitch_pred_out = None
 
@@ -359,7 +370,10 @@ class DiffSingerVariance(CategorizedModule, ParameterAdaptorModule):
             ]
             var_cond += torch.stack(variance_embeds, dim=-1).sum(-1)
 
-        variance_outputs = self.variance_predictor(var_cond, variance_inputs, infer=infer)
+        variance_outputs = self.variance_predictor(
+            var_cond, variance_inputs, infer=infer,
+            padding_mask=None if infer else padding_mask
+        )
 
         if infer:
             variances_pred_out = self.collect_variance_outputs(variance_outputs)

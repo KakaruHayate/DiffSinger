@@ -34,17 +34,18 @@ class RectifiedFlow(nn.Module):
         self.register_buffer('spec_min', spec_min, persistent=False)
         self.register_buffer('spec_max', spec_max, persistent=False)
 
-    def p_losses(self, x_end, t1, cond, t2=None, mask=None):
+    def p_losses(self, x_end, t1, cond, t2=None, mask=None, padding_mask=None):
         t = t1 if mask is None else t1 + (t2 - t1) * mask
         x_start = torch.randn_like(x_end)
         x_t = x_start + t[:, None, None,:] * (x_end - x_start)
         s1 = t1 * self.time_scale_factor
         s2 = None if t2 is None else t2 * self.time_scale_factor
-        v_pred = self.velocity_fn(x_t, s1, cond, s2, mask)
+        v_pred = self.velocity_fn(x_t, s1, cond, s2, mask, padding_mask=padding_mask)
 
         return v_pred, x_end - x_start, t
 
-    def forward(self, condition, gt_spec=None, src_spec=None, infer=True):
+    def forward(self, condition, gt_spec=None, src_spec=None, infer=True,
+                padding_mask=None):
         cond = condition.transpose(1, 2)
         b, _, n_frames = cond.shape
         device = condition.device
@@ -61,7 +62,8 @@ class RectifiedFlow(nn.Module):
             else:
                 t2 = None
                 mask = None
-            v_pred, v_gt, t = self.p_losses(spec, t1, cond=cond, t2=t2, mask=mask)
+            v_pred, v_gt, t = self.p_losses(spec, t1, cond=cond, t2=t2, mask=mask,
+                                            padding_mask=padding_mask)
             return v_pred, v_gt, t
         else:
             # src_spec: [B, T, M] or [B, F, T, M]

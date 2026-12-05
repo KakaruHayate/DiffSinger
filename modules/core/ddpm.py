@@ -212,12 +212,12 @@ class GaussianDiffusion(nn.Module):
                 extract(self.sqrt_one_minus_alphas_cumprod, t, x_start.shape) * noise
         )
 
-    def p_losses(self, x_start, t, cond, noise=None):
+    def p_losses(self, x_start, t, cond, noise=None, padding_mask=None):
         if noise is None:
             noise = torch.randn_like(x_start)
 
         x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise)
-        x_recon = self.denoise_fn(x_noisy, t, cond)
+        x_recon = self.denoise_fn(x_noisy, t, cond, padding_mask=padding_mask)
 
         return x_recon, noise
 
@@ -353,7 +353,8 @@ class GaussianDiffusion(nn.Module):
         x = x.transpose(2, 3).squeeze(1)  # [B, F, M, T] => [B, T, M] or [B, F, T, M]
         return x
 
-    def forward(self, condition, gt_spec=None, src_spec=None, infer=True):
+    def forward(self, condition, gt_spec=None, src_spec=None, infer=True,
+                padding_mask=None):
         """
             conditioning diffusion, use fastspeech2 encoder output as the condition
         """
@@ -366,7 +367,7 @@ class GaussianDiffusion(nn.Module):
             if self.num_feats == 1:
                 spec = spec[:, None, :, :]  # [B, F=1, M, T]
             t = torch.randint(0, self.k_step, (b,), device=device).long()
-            x_recon, noise = self.p_losses(spec, t, cond=cond)
+            x_recon, noise = self.p_losses(spec, t, cond=cond, padding_mask=padding_mask)
             return x_recon, noise
         else:
             # src_spec: [B, T, M] or [B, F, T, M]

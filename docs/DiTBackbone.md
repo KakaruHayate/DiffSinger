@@ -69,6 +69,28 @@ Initialization follows F5-TTS: adaLN modulation layers, the final adaLN and the
 output projection are zero-initialized, so every block starts as an identity
 mapping.
 
+## Padding mask
+
+Batches are padded to the longest sample. Because the DiT uses global
+self-attention, padded tail frames would otherwise leak into the valid frames
+(both as keys in the softmax and through the convolutional position embedding).
+`DiT.forward` therefore accepts a `padding_mask` ([B, T], True = real frame):
+
+- `DiffSingerAcoustic` / `DiffSingerVariance` derive it as `mel2ph > 0` and pass
+  it through `RectifiedFlow` / `GaussianDiffusion` to the backbone (training
+  paths only);
+- padded frames are masked out of the attention softmax (SDPA `attn_mask`, or
+  `-inf` in the manual/ONNX path) and zeroed before/after the conv position
+  embedding;
+- inference has no padding (batch = 1, exact frame count), so `None` is passed
+  and eager inference matches the ONNX graph exactly;
+- `LYNXNet2` / `LYNXNet` / `WaveNet` accept and ignore the argument, so the
+  wrapper can pass it regardless of the configured backbone.
+
+Regression test: `_local_test/test_padding_mask.py` checks that arbitrary junk
+in the padded tail does not change any valid-frame output when the mask is
+passed (and does change it when it is not, as a control).
+
 ## Parameter parity
 
 Backbone parameter counts against the default `LYNXNet2` configs

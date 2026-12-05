@@ -32,6 +32,13 @@ Design notes (differences from F5-TTS, driven by DiffSinger / ONNX):
   optimizer used here). F5-TTS's ``nn.Mish`` is kept: the ONNX exporter
   decomposes ``aten::mish`` into Softplus + Tanh + Mul, so it works on opset 17
   (verified: traced and scripted export, ONNX checker OK, ORT diff ~5e-7).
+- Batches are padded to the longest sample in the batch. ``padding_mask``
+  ([B, T], True = real frame), derived from ``mel2ph > 0`` by the top-level
+  acoustic/variance models, hides padded frames from the attention softmax and
+  zeroes them around the convolutional position embedding. Without it a global
+  attention backbone leaks tail padding into the valid frames. At inference
+  there is no padding (batch = 1, exact frame count), so ``None`` is passed -
+  this keeps eager inference and the ONNX graph identical.
 - When ``use_conditioner_cache`` is set, the conditioner projection is a
   ``Conv1d`` (as in LYNXNet2) so that the ONNX exporter can hoist it out of the
   denoising loop (``utils.onnx_helper.graph_extract_conditioner_projections``).
@@ -123,9 +130,18 @@ class ConvPositionEmbedding(nn.Module):
             nn.Mish(),
         )
 
-    def forward(self, x):
-        # x: [B, T, C]
-        return self.conv1d(x.transpose(1, 2)).transpose(1, 2)
+    def forward(self, x, mask=None):
+        """
+        :param x: [B, T, C]
+        :param mask: [B, T] bool, True for valid (non-padding) frames
+        """
+        x = x.transpose(1, 2)  # [B, C, T]
+        if mask is not None:
+            x = x.masked_fill(~mask[:, None, :], 0.0)
+        x = self.conv1d(x)
+        if mask is not None:
+            x = x.masked_fill(~mask[:, None, :], 0.0)
+        return x.transpose(1, 2)
 
 
 class AdaLayerNorm(nn.Module):
@@ -205,7 +221,13 @@ class Attention(nn.Module):
         self.to_out = nn.Linear(self.inner_dim, dim, bias=True)
         self.dropout = nn.Dropout(dropout) if float(dropout) > 0. else nn.Identity()
 
-    def forward(self, x, rope=None):
+    def forward(self, x, rope=None, attn_mask=None):
+        """
+        :param x: [B, T, C]
+        :param rope: optional (cos, sin) rotary embedding
+        :param attn_mask: optional bool mask of shape [B, 1, 1, T] (True = keep);
+            used to hide padded frames from the attention softmax
+        """
         # x: [B, T, C]
         bsz, seq_len, _ = x.shape
         q = self.to_q(x).view(bsz, seq_len, self.num_heads, self.dim_head).transpose(1, 2)
@@ -224,13 +246,15 @@ class Attention(nn.Module):
         if self.use_sdpa and not torch.jit.is_tracing():
             out = F.scaled_dot_product_attention(
                 q, k, v,
-                attn_mask=None,
+                attn_mask=attn_mask,
                 dropout_p=self.dropout_p if self.training else 0.0,
                 is_causal=False,
             )
         else:
             # ONNX/TorchScript path: [B, heads, T, T]
             attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            if attn_mask is not None:
+                attn = attn.masked_fill(~attn_mask, float('-inf'))
             attn = torch.softmax(attn, dim=-1)
             attn = self.dropout(attn)
             out = torch.matmul(attn, v)  # [B, heads, T, dim_head]
@@ -269,9 +293,9 @@ class DiTBlock(nn.Module):
         self.ff_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.ff = FeedForward(dim=dim, mult=ff_mult, dropout=dropout)
 
-    def forward(self, x, t, rope=None):
+    def forward(self, x, t, rope=None, attn_mask=None):
         norm, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.attn_norm(x, t)
-        x = x + gate_msa * self.attn(norm, rope=rope)
+        x = x + gate_msa * self.attn(norm, rope=rope, attn_mask=attn_mask)
         norm = self.ff_norm(x) * (1 + scale_mlp) + shift_mlp
         x = x + gate_mlp * self.ff(norm)
         return x
@@ -383,13 +407,18 @@ class DiT(nn.Module):
             diffusion_step = diffusion_step.reshape(-1)
         return self.diffusion_embedding(diffusion_step)
 
-    def forward(self, spec, diffusion_step, cond, diffusion_step_2=None, mask=None):
+    def forward(self, spec, diffusion_step, cond, diffusion_step_2=None, mask=None,
+                padding_mask=None):
         """
         :param spec: [B, F, M, T]
         :param diffusion_step: [B] or [B, 1]
         :param cond: [B, H, T]
         :param diffusion_step_2: same as ``diffusion_step``, used with ``mask``
         :param mask: [B, T] selector of the second timestep (dual timestep)
+        :param padding_mask: [B, T] bool, True for valid frames. Frames that are
+            padding are hidden from the attention softmax and zeroed around the
+            convolutional position embedding. ``None`` means "all frames valid"
+            (eager inference / ONNX export).
         :return: [B, F, M, T]
         """
         if self.n_feats == 1:
@@ -404,7 +433,16 @@ class DiT(nn.Module):
         else:
             x = x + self.conditioner_projection(cond.transpose(1, 2))
 
-        x = x + self.conv_pos_embed(x)
+        keep = None
+        attn_mask = None
+        if padding_mask is not None:
+            keep = padding_mask.to(torch.bool)
+            # A sample with no valid frame cannot happen in practice, but guard
+            # against an all-masked softmax row (which would produce NaNs).
+            keep = keep | (~keep.any(dim=1, keepdim=True))
+            attn_mask = keep[:, None, None, :]  # [B, 1, 1, T]
+
+        x = x + self.conv_pos_embed(x, mask=keep)
 
         t = self._embed_timestep(diffusion_step)  # [B, C]
         if mask is not None:
@@ -419,11 +457,11 @@ class DiT(nn.Module):
         if self.gradient_checkpointing and self.training:
             for block in self.transformer_blocks:
                 x = torch.utils.checkpoint.checkpoint(
-                    block, x, t, rope, use_reentrant=False
+                    block, x, t, rope, attn_mask, use_reentrant=False
                 )
         else:
             for block in self.transformer_blocks:
-                x = block(x, t, rope=rope)
+                x = block(x, t, rope=rope, attn_mask=attn_mask)
 
         x = self.norm_out(x, t)
         x = self.output_projection(x).transpose(1, 2)  # [B, F * M, T]
