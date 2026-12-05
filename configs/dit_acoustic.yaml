@@ -152,6 +152,7 @@ backbone_args:
   use_rope: true
   rope_theta: 10000.0
   qk_norm: false
+  use_sdpa: true            # fused attention for training; ONNX export uses the manual path
   gradient_checkpointing: true
 
 # train and eval (tuned for a single 8 GB GPU: full-attention DiT is O(T^2))

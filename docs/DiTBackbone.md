@@ -38,9 +38,9 @@ Architecture (F5-TTS DiT, adapted for SVS):
 | --- | --- |
 | Input | `Linear(in_dims*n_feats, C)` on the flattened spec, plus the frame-aligned `cond` projected by the *conditioner projection* |
 | Conditioner projection | `Conv1d(hidden_size, C, 1)` when `use_conditioner_cache: true` (as in `LYNXNet2`, so the ONNX exporter can hoist it out of the denoising loop), otherwise `Linear` |
-| Position | convolutional position embedding (2 depth-wise convs, k=31, SiLU) **+ RoPE in attention** |
+| Position | convolutional position embedding (2 depth-wise convs, k=31, hand-written Mish) **+ RoPE in attention** |
 | Blocks | `num_layers` x F5 `DiTBlock`: adaLN-zero (6-way modulation) -> MHSA -> adaLN -> GELU feed-forward |
-| Attention | plain q/k/v linears, optional qk-RMSNorm, explicit `matmul -> softmax -> matmul` (no SDPA) |
+| Attention | plain q/k/v linears, optional qk-RMSNorm; fused `F.scaled_dot_product_attention` for training/eager, explicit `matmul -> softmax -> matmul` while tracing for ONNX |
 | Timestep | sinusoidal embedding + 2-layer MLP, feeding every adaLN |
 | Dual timestep | when `mask` is given the two timestep embeddings are blended **per frame**, so the adaLN modulation becomes per-token |
 | Output | final adaLN -> `Linear(C, in_dims*n_feats)` (zero-initialized) |
@@ -49,13 +49,19 @@ Deviations from F5-TTS, all driven by DiffSinger's interface or ONNX export:
 
 - no text tokens / text encoder: SVS conditioning is the frame-aligned encoder
   output `cond`;
-- `nn.Mish` in the conv position embedding is replaced with `nn.SiLU` (Mish is
-  not portable across ONNX opsets);
+- Mish is kept (F5-TTS uses it) but implemented by hand as
+  `x * tanh(softplus(x))`: the fused `nn.Mish` op only exists from ONNX opset 18,
+  while Softplus/Tanh/Mul are portable to opset 17;
+- `SiLU` is avoided entirely: it is numerically fragile together with the
+  Muon/AdamW optimizer split used here (see the module docstring);
 - RoPE cos/sin are computed at run time from `torch.arange(T)` instead of being
   sliced from a precomputed table, so the exported graph stays dynamic in the
   frame count;
-- attention is written with explicit matmul/softmax instead of
-  `F.scaled_dot_product_attention`, for the TorchScript ONNX exporter;
+- training and eager inference use fused `F.scaled_dot_product_attention`;
+  the TorchScript ONNX exporters trace the backbone, and inside
+  `torch.jit.trace` (`torch.jit.is_tracing()`) the module switches to the
+  explicit matmul/softmax implementation, so the exported graph never contains
+  an SDPA op and stays dynamic in the frame count;
 - `use_dual_timestep` support (not present in F5-TTS);
 - optional gradient checkpointing for training on small GPUs.
 

@@ -22,9 +22,16 @@ Design notes (differences from F5-TTS, driven by DiffSinger / ONNX):
   after the input projection (same as LYNXNet2).
 - ``use_dual_timestep`` is supported: when ``mask`` is given, the two timestep
   embeddings are blended per frame and the adaLN modulation becomes per-token.
-- Attention is written with explicit matmul/softmax (no
-  ``F.scaled_dot_product_attention``) and RoPE uses a runtime ``arange`` so that
-  the exported ONNX graph stays valid for dynamic frame counts.
+- Training (and eager inference) use PyTorch's fused
+  ``F.scaled_dot_product_attention``. The ONNX export path uses explicit
+  matmul/softmax instead: the backbone is traced by the exporters, and during
+  ``torch.jit.trace`` (``torch.jit.is_tracing()``) the manual branch is baked
+  into the graph, so the exported ONNX model has no SDPA op. RoPE uses a runtime
+  ``arange`` so that the exported graph stays valid for dynamic frame counts.
+- Activation functions avoid ``SiLU`` (numerically fragile under the Muon/AdamW
+  optimizer used here). F5-TTS's Mish is kept but implemented by hand as
+  ``x * tanh(softplus(x))``; that form only needs Softplus/Tanh/Mul, which is
+  exportable to ONNX opset 17, while the fused ``Mish`` op needs opset 18.
 - When ``use_conditioner_cache`` is set, the conditioner projection is a
   ``Conv1d`` (as in LYNXNet2) so that the ONNX exporter can hoist it out of the
   denoising loop (``utils.onnx_helper.graph_extract_conditioner_projections``).
@@ -53,6 +60,23 @@ class RMSNorm(nn.Module):
         variance = x.pow(2).mean(dim=-1, keepdim=True)
         x = x * torch.rsqrt(variance + self.eps)
         return x * self.weight
+
+
+class Mish(nn.Module):
+    """``x * tanh(softplus(x))``, dispatched by hand instead of ``nn.Mish``.
+
+    ``F.softplus`` is numerically stable (it switches to the identity above the
+    threshold), and Softplus/Tanh/Mul are all native ONNX opset-17 ops, whereas
+    the fused ``Mish`` op only exists from opset 18.
+
+    ``SiLU`` is deliberately not used anywhere in this backbone: it is
+    numerically fragile together with the Muon/AdamW optimizer split used by
+    DiffSinger (large pre-activations occasionally produce unstable updates).
+    Mish - the activation F5-TTS actually uses - behaves better here.
+    """
+
+    def forward(self, x):
+        return x * torch.tanh(F.softplus(x))
 
 
 def rotate_half(x):
@@ -96,8 +120,8 @@ def apply_rotary_pos_emb(x, cos, sin):
 class ConvPositionEmbedding(nn.Module):
     """Local convolutional position embedding (F5-TTS ``ConvPositionEmbedding``).
 
-    ``nn.Mish`` is replaced by ``nn.SiLU``: SiLU exports as a plain
-    Sigmoid+Mul (opset 17), while Mish needs a newer/less portable lowering.
+    Uses the hand-written :class:`Mish` (F5-TTS uses Mish as well) instead of
+    ``nn.Mish``/``nn.SiLU``; see :class:`Mish` for why.
     """
 
     def __init__(self, dim, kernel_size=31, groups=16):
@@ -108,12 +132,12 @@ class ConvPositionEmbedding(nn.Module):
                 dim, dim, kernel_size, groups=groups, padding=kernel_size // 2,
                 init_method=default_conv_weight_init
             ),
-            nn.SiLU(),
+            Mish(),
             NHWCConv1d(
                 dim, dim, kernel_size, groups=groups, padding=kernel_size // 2,
                 init_method=default_conv_weight_init
             ),
-            nn.SiLU(),
+            Mish(),
         )
 
     def forward(self, x):
@@ -127,7 +151,7 @@ class AdaLayerNorm(nn.Module):
     def __init__(self, dim):
         super().__init__()
         self.dim = dim
-        self.silu = nn.SiLU()
+        self.act = Mish()
         self.linear = nn.Linear(dim, dim * 6)
         self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
 
@@ -136,7 +160,7 @@ class AdaLayerNorm(nn.Module):
         :param x: [B, T, C]
         :param emb: [B, C] (global) or [B, T, C] (per-frame / dual timestep)
         """
-        mod = self.linear(self.silu(emb))
+        mod = self.linear(self.act(emb))
         if mod.dim() == 2:
             mod = mod.unsqueeze(1)  # [B, C] -> [B, 1, C]
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = torch.split(
@@ -152,12 +176,12 @@ class AdaLayerNormFinal(nn.Module):
     def __init__(self, dim):
         super().__init__()
         self.dim = dim
-        self.silu = nn.SiLU()
+        self.act = Mish()
         self.linear = nn.Linear(dim, dim * 2)
         self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
 
     def forward(self, x, emb):
-        mod = self.linear(self.silu(emb))
+        mod = self.linear(self.act(emb))
         if mod.dim() == 2:
             mod = mod.unsqueeze(1)
         scale, shift = torch.split(mod, self.dim, dim=-1)
@@ -165,9 +189,16 @@ class AdaLayerNormFinal(nn.Module):
 
 
 class Attention(nn.Module):
-    """Multi-head self-attention, written for ONNX dynamic sequence lengths."""
+    """Multi-head self-attention.
 
-    def __init__(self, dim, num_heads, dim_head, dropout=0.0, qk_norm=False):
+    Training/eager inference uses ``F.scaled_dot_product_attention`` (flash /
+    memory-efficient kernels). While ``torch.jit.trace`` runs (the ONNX exporters
+    trace the backbone before exporting it) the explicit matmul/softmax path is
+    baked into the graph instead, because the TorchScript ONNX exporter has no
+    SDPA lowering for opset 17.
+    """
+
+    def __init__(self, dim, num_heads, dim_head, dropout=0.0, qk_norm=False, use_sdpa=True):
         super().__init__()
         assert dim == num_heads * dim_head, \
             f'dim {dim} must equal num_heads {num_heads} * dim_head {dim_head}'
@@ -176,6 +207,8 @@ class Attention(nn.Module):
         self.dim_head = dim_head
         self.inner_dim = num_heads * dim_head
         self.scale = dim_head ** -0.5
+        self.use_sdpa = use_sdpa
+        self.dropout_p = float(dropout)
 
         self.to_q = nn.Linear(dim, self.inner_dim, bias=True)
         self.to_k = nn.Linear(dim, self.inner_dim, bias=True)
@@ -205,11 +238,19 @@ class Attention(nn.Module):
             q = apply_rotary_pos_emb(q, cos, sin)
             k = apply_rotary_pos_emb(k, cos, sin)
 
-        # [B, heads, T, T]
-        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-        attn = torch.softmax(attn, dim=-1)
-        attn = self.dropout(attn)
-        out = torch.matmul(attn, v)  # [B, heads, T, dim_head]
+        if self.use_sdpa and not torch.jit.is_tracing():
+            out = F.scaled_dot_product_attention(
+                q, k, v,
+                attn_mask=None,
+                dropout_p=self.dropout_p if self.training else 0.0,
+                is_causal=False,
+            )
+        else:
+            # ONNX/TorchScript path: [B, heads, T, T]
+            attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            attn = torch.softmax(attn, dim=-1)
+            attn = self.dropout(attn)
+            out = torch.matmul(attn, v)  # [B, heads, T, dim_head]
         out = out.transpose(1, 2).reshape(bsz, seq_len, self.inner_dim)
         return self.to_out(out)
 
@@ -234,12 +275,13 @@ class FeedForward(nn.Module):
 class DiTBlock(nn.Module):
     """F5-TTS ``DiTBlock``: adaLN -> self-attention -> adaLN -> feed-forward."""
 
-    def __init__(self, dim, num_heads, dim_head, ff_mult=4, dropout=0.0, qk_norm=False):
+    def __init__(self, dim, num_heads, dim_head, ff_mult=4, dropout=0.0, qk_norm=False,
+                 use_sdpa=True):
         super().__init__()
         self.attn_norm = AdaLayerNorm(dim)
         self.attn = Attention(
             dim=dim, num_heads=num_heads, dim_head=dim_head,
-            dropout=dropout, qk_norm=qk_norm
+            dropout=dropout, qk_norm=qk_norm, use_sdpa=use_sdpa
         )
         self.ff_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.ff = FeedForward(dim=dim, mult=ff_mult, dropout=dropout)
@@ -262,7 +304,7 @@ class DiT(nn.Module):
             use_conditioner_cache=False,
             conv_pos_kernel_size=31, conv_pos_groups=16,
             use_rope=True, rope_theta=10000.0,
-            qk_norm=False, gradient_checkpointing=False,
+            qk_norm=False, use_sdpa=True, gradient_checkpointing=False,
     ):
         """
         :param in_dims: number of output channels (mel bins, repeat bins, ...)
@@ -278,6 +320,9 @@ class DiT(nn.Module):
         :param conv_pos_groups: groups of the convolutional position embedding
         :param use_rope: apply rotary position embedding to q/k
         :param qk_norm: apply RMSNorm to q/k
+        :param use_sdpa: use fused ``F.scaled_dot_product_attention`` for training
+            and eager inference; the ONNX/tracing path always falls back to the
+            explicit matmul/softmax implementation
         :param gradient_checkpointing: recompute blocks during backward (training only)
         """
         super().__init__()
@@ -286,6 +331,7 @@ class DiT(nn.Module):
         self.num_channels = num_channels
         self.num_layers = num_layers
         self.gradient_checkpointing = gradient_checkpointing
+        self.use_sdpa = use_sdpa
 
         if dim_head is None:
             dim_head = num_channels // num_heads
@@ -326,7 +372,8 @@ class DiT(nn.Module):
         self.transformer_blocks = nn.ModuleList([
             DiTBlock(
                 dim=num_channels, num_heads=num_heads, dim_head=dim_head,
-                ff_mult=ff_mult, dropout=dropout_rate, qk_norm=qk_norm
+                ff_mult=ff_mult, dropout=dropout_rate, qk_norm=qk_norm,
+                use_sdpa=use_sdpa
             )
             for _ in range(num_layers)
         ])
