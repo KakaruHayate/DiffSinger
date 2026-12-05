@@ -679,7 +679,7 @@ class DiffSingerVarianceExporter(BaseExporter):
             }
         )
         print(f'Running ONNX Simplifier on {self.fs2_class_name}...')
-        linguistic, check = onnxsim.simplify(linguistic, include_subgraph=True)
+        linguistic, check = onnx_helper.simplify_model(linguistic, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
         onnx_helper.model_reorder_io_list(
             linguistic, 'input',
@@ -696,7 +696,7 @@ class DiffSingerVarianceExporter(BaseExporter):
             }
         )
         print(f'Running ONNX Simplifier on {self.dur_predictor_class_name}...')
-        dur_predictor, check = onnxsim.simplify(dur_predictor, include_subgraph=True)
+        dur_predictor, check = onnx_helper.simplify_model(dur_predictor, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
         print(f'| optimize graph: {self.dur_predictor_class_name}')
         return dur_predictor
@@ -707,14 +707,14 @@ class DiffSingerVarianceExporter(BaseExporter):
         onnx_helper.model_override_io_shapes(
             pitch_pre, output_shapes={'pitch_cond': (1, 'n_frames', hparams['hidden_size'])}
         )
-        pitch_pre, check = onnxsim.simplify(pitch_pre, include_subgraph=True)
+        pitch_pre, check = onnx_helper.simplify_model(pitch_pre, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
 
         onnx_helper.model_override_io_shapes(
             pitch_predictor, output_shapes={'x_pred': (1, 'n_frames')}
         )
         print(f'Running ONNX Simplifier #1 on {self.pitch_predictor_class_name}...')
-        pitch_predictor, check = onnxsim.simplify(pitch_predictor, include_subgraph=True)
+        pitch_predictor, check = onnx_helper.simplify_model(pitch_predictor, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
         onnx_helper.graph_fold_back_to_squeeze(pitch_predictor.graph)
         onnx_helper.graph_extract_conditioner_projections(
@@ -724,7 +724,7 @@ class DiffSingerVarianceExporter(BaseExporter):
         )
         onnx_helper.graph_remove_unused_values(pitch_predictor.graph)
         print(f'Running ONNX Simplifier #2 on {self.pitch_predictor_class_name}...')
-        pitch_predictor, check = onnxsim.simplify(pitch_predictor, include_subgraph=True)
+        pitch_predictor, check = onnx_helper.simplify_model(pitch_predictor, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
 
         onnx_helper.model_add_prefixes(pitch_pre, node_prefix='/pre', ignored_pattern=r'.*embed.*')
@@ -756,7 +756,7 @@ class DiffSingerVarianceExporter(BaseExporter):
         onnx_helper.model_override_io_shapes(
             var_pre, output_shapes={'variance_cond': (1, 'n_frames', hparams['hidden_size'])}
         )
-        var_pre, check = onnxsim.simplify(var_pre, include_subgraph=True)
+        var_pre, check = onnx_helper.simplify_model(var_pre, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
 
         onnx_helper.model_override_io_shapes(
@@ -767,7 +767,7 @@ class DiffSingerVarianceExporter(BaseExporter):
             }
         )
         print(f'Running ONNX Simplifier #1 on {self.multi_var_predictor_class_name}...')
-        var_diffusion, check = onnxsim.simplify(var_diffusion, include_subgraph=True)
+        var_diffusion, check = onnx_helper.simplify_model(var_diffusion, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
         onnx_helper.graph_fold_back_to_squeeze(var_diffusion.graph)
         onnx_helper.graph_extract_conditioner_projections(
@@ -777,10 +777,10 @@ class DiffSingerVarianceExporter(BaseExporter):
         )
         onnx_helper.graph_remove_unused_values(var_diffusion.graph)
         print(f'Running ONNX Simplifier #2 on {self.multi_var_predictor_class_name}...')
-        var_diffusion, check = onnxsim.simplify(var_diffusion, include_subgraph=True)
+        var_diffusion, check = onnx_helper.simplify_model(var_diffusion, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
 
-        var_post, check = onnxsim.simplify(var_post, include_subgraph=True)
+        var_post, check = onnx_helper.simplify_model(var_post, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
 
         ignored_variance_names = '|'.join([f'({v_name})' for v_name in self.model.variance_prediction_list])

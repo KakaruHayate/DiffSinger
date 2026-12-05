@@ -420,3 +420,22 @@ def graph_remove_unused_values(graph: GraphProto):
 
     _record_usage_recursive(graph)
     _clean_unused_recursively(graph)
+
+def simplify_model(model: ModelProto, **kwargs):
+    """Run onnxsim and drop its metadata from the result.
+
+    onnxsim records ``onnxsim.removed_nodes.count`` (and a few other properties)
+    in ``model.metadata_props``. ``onnx.compose.merge_models`` refuses to merge two
+    models whose metadata differ, so simplifying the encoder and the diffusion
+    graphs separately makes the later merge fail with::
+
+        ValueError: Can't merge models with different values for the same model
+        metadata property. Found: property = onnxsim.removed_nodes.count, ...
+
+    The merged artifact does not use that metadata, so it is cleared here.
+    """
+    import onnxsim
+    model, check = onnxsim.simplify(model, **kwargs)
+    del model.metadata_props[:]
+    return model, check
+

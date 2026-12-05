@@ -347,7 +347,7 @@ class DiffSingerAcousticExporter(BaseExporter):
 
     def _optimize_fs2_aux_graph(self, fs2: onnx.ModelProto) -> onnx.ModelProto:
         print(f'Running ONNX Simplifier on {self.fs2_aux_class_name}...')
-        fs2, check = onnxsim.simplify(fs2, include_subgraph=True)
+        fs2, check = onnx_helper.simplify_model(fs2, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
         onnx_helper.model_reorder_io_list(
             fs2, 'input',
@@ -361,7 +361,7 @@ class DiffSingerAcousticExporter(BaseExporter):
             'mel': (1, 'n_frames', hparams['audio_num_mel_bins'])
         })
         print(f'Running ONNX Simplifier #1 on {self.diffusion_class_name}...')
-        diffusion, check = onnxsim.simplify(diffusion, include_subgraph=True)
+        diffusion, check = onnx_helper.simplify_model(diffusion, include_subgraph=True)
         assert check, 'Simplified ONNX model could not be validated'
         onnx_helper.graph_fold_back_to_squeeze(diffusion.graph)
         onnx_helper.graph_extract_conditioner_projections(
@@ -371,7 +371,7 @@ class DiffSingerAcousticExporter(BaseExporter):
         )
         onnx_helper.graph_remove_unused_values(diffusion.graph)
         print(f'Running ONNX Simplifier #2 on {self.diffusion_class_name}...')
-        diffusion, check = onnxsim.simplify(
+        diffusion, check = onnx_helper.simplify_model(
             diffusion,
             include_subgraph=True
         )
@@ -399,7 +399,7 @@ class DiffSingerAcousticExporter(BaseExporter):
         merged.graph.name = fs2.graph.name
 
         print(f'Running ONNX Simplifier on {self.model_class_name}...')
-        merged, check = onnxsim.simplify(
+        merged, check = onnx_helper.simplify_model(
             merged,
             include_subgraph=True
         )
