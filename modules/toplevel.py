@@ -340,7 +340,9 @@ class DiffSingerVariance(CategorizedModule, ParameterAdaptorModule):
                     pitch_cond += self.base_pitch_embed(base_pitch[:, :, None])
 
             if infer:
-                pitch_pred_out = self.pitch_predictor(pitch_cond, infer=True)
+                pitch_pred_out = self.pitch_predictor(
+                    pitch_cond, infer=True, padding_mask=padding_mask
+                )
             else:
                 pitch_pred_out = self.pitch_predictor(
                     pitch_cond, pitch - base_pitch, infer=False, padding_mask=padding_mask
@@ -371,8 +373,7 @@ class DiffSingerVariance(CategorizedModule, ParameterAdaptorModule):
             var_cond += torch.stack(variance_embeds, dim=-1).sum(-1)
 
         variance_outputs = self.variance_predictor(
-            var_cond, variance_inputs, infer=infer,
-            padding_mask=None if infer else padding_mask
+            var_cond, variance_inputs, infer=infer, padding_mask=padding_mask
         )
 
         if infer:

@@ -82,8 +82,16 @@ self-attention, padded tail frames would otherwise leak into the valid frames
 - padded frames are masked out of the attention softmax (SDPA `attn_mask`, or
   `-inf` in the manual/ONNX path) and zeroed before/after the conv position
   embedding;
-- inference has no padding (batch = 1, exact frame count), so `None` is passed
-  and eager inference matches the ONNX graph exactly;
+- the same mask is passed on the inference paths. ONNX inference has no padding
+  (batch = 1, frame count = sum of durations), so there the mask is simply not
+  needed - the exported graph has no padding-mask ops; the "mask" nodes one can
+  see in an exported graph are the retake/inpaint mask inputs and the
+  FastSpeech2 / melody-encoder text padding masks, which belong to the
+  pre-existing conditioning stack;
+- inference padding is possible in eager mode only when a batch is padded
+  (`max_val_batch_size > 1`) or via the `predict_dur` "inference from file" path,
+  which pads `mel2ph` with zeros; the mask keeps such tail frames from
+  contaminating the valid frames;
 - `LYNXNet2` / `LYNXNet` / `WaveNet` accept and ignore the argument, so the
   wrapper can pass it regardless of the configured backbone.
 
