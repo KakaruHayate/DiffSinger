@@ -2,12 +2,14 @@ import torch.nn
 from modules.backbones.wavenet import WaveNet
 from modules.backbones.lynxnet import LYNXNet
 from modules.backbones.lynxnet2 import LYNXNet2
+from modules.backbones.dit import DiT
 from utils import filter_kwargs
 
 BACKBONES = {
     'wavenet': WaveNet,
     'lynxnet': LYNXNet,
     'lynxnet2': LYNXNet2,
+    'dit': DiT,
 }
 
 

@@ -1,0 +1,168 @@
+base_config:
+  - configs/acoustic.yaml
+
+task_cls: training.acoustic_task.AcousticTask
+
+# ---------------------------------------------------------------------------
+# DiT acoustic model experiment.
+#
+# Backbone: modules/backbones/dit.py  (F5-TTS style DiT, 8 blocks x 512 ch)
+# Parameter parity with the default LYNXNet2 acoustic backbone:
+#   LYNXNet2 (num_channels=1024, num_layers=6)  -> 40.75 M
+#   DiT      (num_channels= 512, num_layers=8)  -> 41.78 M  (+2.5%)
+# The rest of the pipeline (FastSpeech2 encoder, reflow, curves) is unchanged.
+# ---------------------------------------------------------------------------
+
+dictionaries:
+  en: dictionaries/dictionary-en.txt
+  ja: dictionaries/dictionary-ja.txt
+  ko: dictionaries/dictionary-ko.txt
+  zh: dictionaries/dictionary-zh.txt
+extra_phonemes:
+  - EP
+  - cl
+  - GS
+  - CL
+  - VF
+  - CR
+  - ap
+  - sp
+  - ep
+  - gs
+  - vf
+  - cr
+merged_phoneme_groups:
+  - - zh/_n
+    - en/n
+  - - zh/_ng
+    - en/ng
+    - ko/NG
+  - - zh/E
+    - en/ah
+  - - zh/u7
+    - en/uh
+  - - zh/A
+    - en/aa
+  - - zh/O
+    - en/ow
+  - - ap
+    - AP
+  - - sp
+    - SP
+  - - ep
+    - EP
+  - - cl
+    - CL
+  - - gs
+    - GS
+  - - vf
+    - VF
+  - - cr
+    - CR
+
+datasets:
+  - language: en
+    raw_data_dir: data/EN_tiny-singing-voice-database
+    speaker: tiny-singing-voice-database
+    spk_id: 0
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_0
+    speaker: Yousa_Normal
+    spk_id: 1
+    test_prefixes:
+      - Vox_3_06
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_1
+    speaker: Yousa_Whisper
+    spk_id: 2
+    test_prefixes:
+      - CODEY_Vox_3_13
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_2
+    speaker: Yousa_Bright
+    spk_id: 3
+    test_prefixes:
+      - Vox_6_21
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_3
+    speaker: Yousa_Cute
+    spk_id: 4
+    test_prefixes:
+      - Vox_4_11
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_classic
+    speaker: Yousa_Classic
+    spk_id: 5
+    test_prefixes:
+      - yousa_classic_Vox_1_005
+  - language: ja
+    raw_data_dir: data/JA_f00001j_yoko_fix/raw
+    speaker: Yoko_Default
+    spk_id: 6
+
+binary_data_dir: data/dit_acoustic/binary
+binarization_args:
+  num_workers: 0
+
+num_spk: 7
+use_spk_id: true
+use_lang_id: true
+num_lang: 4
+
+# Keep augmentation off: the DiT comparison only needs the backbone difference.
+augmentation_args:
+  random_pitch_shifting:
+    enabled: false
+    range: [-5., 5.]
+    scale: 0.75
+  fixed_pitch_shifting:
+    enabled: false
+    targets: [-5., 5.]
+    scale: 0.5
+  random_time_stretching:
+    enabled: false
+    range: [0.5, 2.]
+    scale: 0.75
+
+# Variance curves are predicted by the separate variance model and fed to the
+# acoustic model, so the acoustic model conditions on them.
+use_energy_embed: false
+use_breathiness_embed: true
+use_voicing_embed: true
+use_tension_embed: true
+use_key_shift_embed: false
+use_speed_embed: false
+use_mix_ln: false
+
+# The DiT predicts the mel spectrogram directly (no shallow-diffusion aux decoder).
+use_shallow_diffusion: false
+use_fused_kernels: false
+
+backbone_type: dit
+backbone_args:
+  num_layers: 8
+  num_channels: 512
+  num_heads: 8
+  dim_head: 64
+  ff_mult: 4
+  dropout_rate: 0.0
+  use_conditioner_cache: true
+  conv_pos_kernel_size: 31
+  conv_pos_groups: 16
+  use_rope: true
+  rope_theta: 10000.0
+  qk_norm: false
+  gradient_checkpointing: true
+
+# train and eval (tuned for a single 8 GB GPU: full-attention DiT is O(T^2))
+max_batch_frames: 6000
+max_batch_size: 6
+max_val_batch_frames: 12000
+max_val_batch_size: 1
+max_updates: 30000
+val_check_interval: 2000
+num_ckpt_keep: 8
+permanent_ckpt_start: 15000
+permanent_ckpt_interval: 5000
+num_valid_plots: 10
+num_sanity_val_steps: 1

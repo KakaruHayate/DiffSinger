@@ -1,0 +1,157 @@
+base_config:
+  - configs/variance.yaml
+
+task_cls: training.variance_task.VarianceTask
+
+# ---------------------------------------------------------------------------
+# DiT pitch model experiment (predict_pitch only).
+#
+# Backbone: modules/backbones/dit.py  (F5-TTS style DiT, 8 blocks x 256 ch)
+# Parameter parity with the default LYNXNet2 pitch backbone:
+#   LYNXNet2 (num_channels=512, num_layers=6)  -> 10.35 M
+#   DiT      (num_channels=256, num_layers=8)  -> 10.51 M  (+1.6%)
+# Shares the binarized variance data with the variance model.
+# ---------------------------------------------------------------------------
+
+dictionaries:
+  en: dictionaries/dictionary-en.txt
+  ja: dictionaries/dictionary-ja.txt
+  ko: dictionaries/dictionary-ko.txt
+  zh: dictionaries/dictionary-zh.txt
+extra_phonemes:
+  - EP
+  - cl
+  - GS
+  - CL
+  - VF
+  - CR
+  - ap
+  - sp
+  - ep
+  - gs
+  - vf
+  - cr
+merged_phoneme_groups:
+  - - zh/_n
+    - en/n
+  - - zh/_ng
+    - en/ng
+    - ko/NG
+  - - zh/E
+    - en/ah
+  - - zh/u7
+    - en/uh
+  - - zh/A
+    - en/aa
+  - - zh/O
+    - en/ow
+  - - ap
+    - AP
+  - - sp
+    - SP
+  - - ep
+    - EP
+  - - cl
+    - CL
+  - - gs
+    - GS
+  - - vf
+    - VF
+  - - cr
+    - CR
+
+datasets:
+  - language: en
+    raw_data_dir: data/EN_tiny-singing-voice-database
+    speaker: tiny-singing-voice-database
+    spk_id: 0
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_0
+    speaker: Yousa_Normal
+    spk_id: 1
+    test_prefixes:
+      - Vox_3_06
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_1
+    speaker: Yousa_Whisper
+    spk_id: 2
+    test_prefixes:
+      - CODEY_Vox_3_13
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_2
+    speaker: Yousa_Bright
+    spk_id: 3
+    test_prefixes:
+      - Vox_6_21
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_3
+    speaker: Yousa_Cute
+    spk_id: 4
+    test_prefixes:
+      - Vox_4_11
+  - language: zh
+    raw_data_dir: data/ZH_0722_yousa_norm/yousa_classic
+    speaker: Yousa_Classic
+    spk_id: 5
+    test_prefixes:
+      - yousa_classic_Vox_1_005
+  - language: ja
+    raw_data_dir: data/JA_f00001j_yoko_fix/raw
+    speaker: Yoko_Default
+    spk_id: 6
+
+binary_data_dir: data/dit_variance/binary
+binarization_args:
+  num_workers: 0
+
+num_spk: 7
+use_spk_id: true
+use_lang_id: true
+num_lang: 4
+
+predict_dur: false
+predict_pitch: true
+predict_energy: false
+predict_breathiness: false
+predict_voicing: false
+predict_tension: false
+
+use_melody_encoder: true
+use_stretch_embed: false
+use_variance_scaling: true
+use_fused_kernels: false
+
+pitch_prediction_args:
+  pitd_norm_min: -8.0
+  pitd_norm_max: 8.0
+  pitd_clip_min: -12.0
+  pitd_clip_max: 12.0
+  repeat_bins: 64
+  backbone_type: dit
+  backbone_args:
+    num_layers: 8
+    num_channels: 256
+    num_heads: 8
+    dim_head: 32
+    ff_mult: 4
+    dropout_rate: 0.0
+    use_conditioner_cache: true
+    conv_pos_kernel_size: 31
+    conv_pos_groups: 16
+    use_rope: true
+    rope_theta: 10000.0
+    qk_norm: false
+    gradient_checkpointing: true
+
+# train and eval (tuned for a single 8 GB GPU)
+max_batch_frames: 12000
+max_batch_size: 12
+max_val_batch_frames: 12000
+max_val_batch_size: 1
+max_updates: 20000
+val_check_interval: 1000
+num_ckpt_keep: 8
+permanent_ckpt_start: 10000
+permanent_ckpt_interval: 5000
+num_valid_plots: 10
+num_sanity_val_steps: 1
